@@ -2323,7 +2323,7 @@ impl Recorder {
         for &entry in entries {
             // SAFETY: the caller's.
             let Some(Says::Unordered { resource, desc }) = (unsafe { self.says(pipe, 1, entry) }) else { continue };
-            let Some(tex) = self.r.textures.get(resource.object).filter(|t| t.twins[0].is_some()) else { continue };
+            let Some(tex) = self.r.textures.get(resource.object).filter(|t| t.twins.may_be()) else { continue };
             let Some((_, part)) = tex.view(desc.as_ref(), true) else { continue };
             let all = counted && texels != 0 && [tex.title.width as u32, tex.title.height].iter().zip(groups).all(|(&size, n)| u64::from(n) * u64::from(texels) >= u64::from(size));
             // Unknown coverage is conservative if a future plan names more.

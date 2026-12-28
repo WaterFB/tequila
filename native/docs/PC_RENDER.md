@@ -1156,6 +1156,8 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_PRELOAD_LIMIT=<n>` | the same for `n` altogether (`auto`: as without it) |
 | `LARP_PC_PRELOAD_WAIT=0` | the game begins at once. Without it, it begins when what is made ahead is there, at most 75 seconds later, behind the window with "Play now" |
 | `LARP_PC_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
+| `LARP_PC_LAZY_TWINS=0` | what shaders write in place of a depth texture is made with the texture, and not when the first of them is to write it (`textures.rs`, `Twins`) |
+| `LARP_COLD_TARGETS=1`, `always` | pictures of the engine's own pool that nobody asked for in 240 frames of play go back to the card: when 85 % of its room is used, or whenever they may (`rested.rs`). Off by default |
 | `LARP_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |
 | `LARP_RRB=1` | textures of the files that the card has no room for lie in the PC's memory |
 | `LARP_PIPELINE_RELEASE=0` | no pipeline state is taken away while the game runs, however many there are |

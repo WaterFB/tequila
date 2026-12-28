@@ -18,6 +18,7 @@ const SAID: Duration = Duration::from_secs(5);
 static MOST: AtomicU32 = AtomicU32::new(0);
 static BEGUN: AtomicU64 = AtomicU64::new(0);
 static IN_THE_WORLD: AtomicBool = AtomicBool::new(false);
+static PLAYS: AtomicBool = AtomicBool::new(false);
 
 /// At most so many frames a second from here on; none: as many as the engine likes.
 pub fn limit(most: Option<u32>) {
@@ -140,10 +141,16 @@ pub(super) fn begins(_: Duration) -> u64 {
 /// All draws since the start.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
+/// The frame before was one of the world, and none of a menu or a loading screen.
+pub(super) fn plays() -> bool {
+    PLAYS.load(Relaxed)
+}
+
 /// A frame is over; `draws`: all since the start.
 pub(super) fn ends(draws: u64) {
     crate::mods::late_plugins::refresh();
     let of_it = draws.saturating_sub(DRAWN.swap(draws, Relaxed));
+    PLAYS.store(of_it >= WORLD, Relaxed);
     if of_it >= WORLD {
         IN_THE_WORLD.store(true, Relaxed);
         WORLD_SINCE.get_or_init(|| {

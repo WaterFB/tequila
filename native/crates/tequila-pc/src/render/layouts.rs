@@ -479,7 +479,7 @@ impl Change {
         Self {
             id: tex.id,
             resource: windows::core::Interface::as_raw(&tex.resource) as usize,
-            twins: tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize)),
+            twins: [0, 1].map(|plane| tex.twins.get(plane).map_or(0, |t| windows::core::Interface::as_raw(t) as usize)),
             of: [mips, slices],
             from, to, range,
             anew: [false; 2],
@@ -687,7 +687,7 @@ impl Tracker {
     /// The engine says how a part of a texture is used from here on: shaders write it, or not. `now`: the change is due (a list of ours is
     /// being recorded, and it is no target the part becomes, which binding it sees to).
     pub(crate) fn state(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool) {
-        let to = if written && tex.written() { Layout::Written } else { Layout::Home };
+        let to = if written && tex.to_be_written() { Layout::Written } else { Layout::Home };
         let state = if to == Layout::Home {
             // What never left home need not be told to stay there.
             let Some(state) = self.states.get_mut(&tex.id) else { return };
@@ -709,7 +709,7 @@ impl Tracker {
     /// twin first, and a plane it leaves alone stays where it is, until something else comes ([`Self::others`]).
     pub(crate) fn does(&mut self, tex: &Tex, does: [Writes; 2]) {
         let Some(state) = self.states.get_mut(&tex.id) else { return };
-        if shape(tex)[..2] != [1, 1] || tex.twins[0].is_none() {
+        if shape(tex)[..2] != [1, 1] || !tex.twins.may_be() {
             return;
         }
         let resource = windows::core::Interface::as_raw(&tex.resource) as usize;
@@ -895,7 +895,7 @@ impl Tracker {
         debug_assert!(self.pending.changes.is_empty() && self.sleeping.is_empty());
         for state in self.states.values_mut() {
             if state.want.iter().any(|w| *w != Layout::Home) {
-                if lazy && state.tex.twins[0].is_none() && state.tex.in_place.is_none() {
+                if lazy && !state.tex.twins.may_be() && state.tex.in_place.is_none() {
                     self.sleeping.push(state.tex.id);
                     continue;
                 }
@@ -966,7 +966,7 @@ impl Tracker {
     /// shared/read-only depth across this ExecuteCommandLists boundary.
     pub(super) fn can_wait(&self) -> bool {
         self.pending.changes.is_empty() && self.behind.is_empty() && self.states.values().all(|s| {
-            s.tex.twins[0].is_none() && s.tex.in_place.is_none() && !s.now.contains(&Layout::DepthRead)
+            !s.tex.twins.may_be() && s.tex.in_place.is_none() && !s.now.contains(&Layout::DepthRead)
         })
     }
 
@@ -994,7 +994,7 @@ impl Tracker {
         }
         let compact = self.elide && self.pending.unwind(&mut self.states);
         for state in self.states.values_mut() {
-            if compact && state.tex.twins[0].is_none() {
+            if compact && !state.tex.twins.may_be() {
                 self.pending.home(state);
             } else {
                 let whole = Range::whole(&state.tex);
@@ -1848,7 +1848,9 @@ mod tests {
         let device = &gpu.device;
         let textures = Textures::new(device).expect("textures");
         let tex = texture(&textures, 1, 3, 53, DEPTH | UNORDERED);
-        let twin = tex.twins[0].clone().expect("one for shaders to write");
+        assert!(tex.twins.may_be() && tex.twins.get(0).is_none(), "made only when shaders are to write");
+        assert!(tex.twins.wanted());
+        let twin = tex.twins.get(0).cloned().expect("one for shaders to write");
         let bytes = crate::render::testgpu::committed(device, D3D12_HEAP_TYPE_DEFAULT, 6 * SLICE, D3D12_RESOURCE_FLAG_NONE);
         let texels: Vec<u8> = (0..3 * SLICE / 2).flat_map(|i| ((i * 37 + 11) as u16).to_le_bytes()).collect();
         gpu.write_buffer(&bytes, 0, &texels);

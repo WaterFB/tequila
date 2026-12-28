@@ -35,7 +35,12 @@ pub(crate) fn committed(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64
 
 impl Gpu {
     /// `None` without a card (the test passes by).
+    ///
+    /// `TEQUILA_TEST_WARP=1`: Windows' own software device, on which a fault cannot take the PC's card along.
     pub(crate) fn get() -> Option<Gpu> {
+        if std::env::var("TEQUILA_TEST_WARP").is_ok_and(|v| v == "1") {
+            return super::files_card::upload_test_gpu();
+        }
         // SAFETY: plain creations.
         unsafe {
             if std::env::var("TEQUILA_D3D_DEBUG").is_ok_and(|v| v == "1") {

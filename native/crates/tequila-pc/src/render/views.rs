@@ -669,6 +669,8 @@ pub(crate) struct Views {
     shows: Box<[Mutex<HashMap<u32, Shown>>]>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
+    /// The persistent slots that show a picture which may go when it is idle ([`super::rested`]), by its object.
+    pooled: Mutex<Map<usize, Vec<Unborn>>>,
     /// Counts each slot's writes: what a thread brings for an older one is let go.
     turns: Box<[AtomicU32]>,
     /// The handle each slot shows, or showed last, a texture of the files of.
@@ -809,6 +811,7 @@ impl Views {
             sampled: Mutex::new((samplers::goes_by(), HashMap::new())),
             shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             unborn: Mutex::default(),
+            pooled: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             whose: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
@@ -1529,6 +1532,9 @@ impl Views {
         // record path, which takes making(place) when rebuilding its own view.
         if place < TITLE && let Some(lender) = records::origin(&w) && (!self.options.opt3 || lender != place) {
             let sum = sum.unwrap_or_else(|| records::sum(&w));
+            if self.textures.idle.mode != super::rested::Mode::Off {
+                self.textures.idle.asked(self.texture_in(lender));
+            }
             // As a rule the place borrows from there already. Then nothing is written, and nobody need be kept out.
             // Never mutate `places` without holding `making(place)`: only a pure read-only check may skip the lock.
             if self.options.opt2 && self.places.still_borrows(place, lender, sum) {
@@ -1608,7 +1614,7 @@ impl Views {
         let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         let is = |r: &ID3D12Resource| r.as_raw() as usize == stands();
         !match shard.get(&slot) {
-            Some(Keep::Ours(t)) => is(&t.resource) || t.twins.iter().flatten().any(is),
+            Some(Keep::Ours(t)) => is(&t.resource) || t.twins.iter().any(is),
             Some(Keep::File(t)) => is(t.resource()),
             None => false,
         }
@@ -1912,6 +1918,60 @@ impl Views {
 
     fn unborn(&self) -> MutexGuard<'_, Map<usize, Vec<Unborn>>> {
         self.unborn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pooled(&self) -> MutexGuard<'_, Map<usize, Vec<Unborn>>> {
+        self.pooled.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A persistent slot shows a picture that may go: it is to be found then.
+    fn note_pooled(&self, object: usize, view: Unborn) {
+        let mut all = self.pooled();
+        let its = all.entry(object).or_default();
+        if its.len() > 64 {
+            its.retain(|v| self.turns[v.slot as usize].load(Relaxed) == v.turn);
+        }
+        its.push(view);
+    }
+
+    /// A frame of play ended: idle pictures go if the card's memory runs short ([`super::rested`]).
+    fn idle(&self) {
+        let of = &self.textures.idle;
+        if !of.frame(super::frames::plays()) {
+            return;
+        }
+        let [used, room] = super::card::memory_used().unwrap_or_default();
+        if let Some(most) = super::rested::may_go(of.mode, used, room, super::card::short()) {
+            self.rested_go(most);
+        }
+    }
+
+    /// So many bytes of them go, the largest first. How many went.
+    fn rested_go(&self, most: u64) -> u64 {
+        let mut went = 0;
+        for (object, id, bytes) in self.textures.rested() {
+            if went >= most {
+                break;
+            }
+            if !self.textures.takes_away(object, id, bytes) {
+                continue;
+            }
+            went += bytes;
+            let slots = self.pooled().remove(&object).unwrap_or_default();
+            for v in slots {
+                {
+                    let _making = self.places.making(v.slot);
+                    // (It shows something else by now, or the picture that came after.)
+                    if self.turns[v.slot as usize].load(Relaxed) != v.turn || self.texture_of[v.slot as usize].load(Relaxed) != id {
+                        continue;
+                    }
+                    // Without a texture the slot shows nothing and waits for one. If there is one again already, it shows that.
+                    self.own(v.slot, object, &v.shape, v.words.as_ref(), v.unordered);
+                }
+                self.tell_borrowers(v.slot);
+            }
+        }
+        went
     }
 
     /// The engine wrote a view for one draw at `record`: into `slot` of the ring. `false`: the slot shows nothing.
@@ -2221,6 +2281,7 @@ impl Views {
 
     fn own_with(&self, slot: u32, object: usize, shape: &[u32; 14], words: Option<&[u32; 10]>, unordered: bool, mut tex: Option<Arc<Tex>>) {
         self.counts.ours.fetch_add(1, Relaxed);
+        let asked = words;
         if tex.is_none() {
             let nothing = || self.nothing(slot, unordered, words.map_or(4, |w| w[1].clamp(2, 10)));
             if !Self::of_ring(slot) {
@@ -2249,7 +2310,10 @@ impl Views {
                 // turn would immediately drop the extra Arc for this draw. Keep the lookup's Arc through descriptor creation.
                 self.texture_of[slot as usize].store(tex.id, Relaxed);
             } else {
-                self.turn(slot, Some(Keep::Ours(tex.clone())));
+                let turn = self.turn(slot, Some(Keep::Ours(tex.clone())));
+                if tex.pooled != 0 && !Self::of_ring(slot) {
+                    self.note_pooled(object, Unborn { slot, turn, shape: *shape, words: asked.copied(), unordered });
+                }
             }
             self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered);
         } else {
@@ -2452,6 +2516,7 @@ impl Views {
         }
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.samplers_anew();
+        self.idle();
         self.places.frame();
         self.vacate(now);
         self.look_through(now);
@@ -2635,6 +2700,9 @@ impl Hears for Views {
 
     fn gone(&self, object: usize, address: u64, _: bool) {
         self.unborn().remove(&object);
+        if self.textures.idle.mode != super::rested::Mode::Off {
+            self.pooled().remove(&object);
+        }
         self.textures.let_go(object, address);
         if files::is_handle(address) {
             self.files.object_gone(address);
@@ -2793,6 +2861,63 @@ mod tests {
     use crate::render::testgpu::Gpu;
 
     const NOTHING: Says = Says::Constant { address: 0, size: 0 };
+
+    #[test]
+    fn an_idle_picture_goes_and_its_slots_show_the_one_that_comes_after_it() {
+        use super::super::{rested, textures::tests::POOLED};
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let mut textures = Textures::new(&gpu.device).expect("textures");
+        textures.idle = rested::Idle::new(rested::Mode::Always);
+        let textures = Arc::new(textures);
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures.clone(), tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        let of_it = Arc::downgrade(&v);
+        textures.on_birth(Box::new(move |object| _ = of_it.upgrade().map(|v| v.born(object))));
+        let shape = [3, 0, 0, 0, 1024, 0, 1024, 1 | 1 << 16, 10, 1, 0, 0, 5, 0];
+        let (object, usual) = (0xb000usize, 0xc000usize);
+        POOLED.set(true);
+        let (first, size) = textures.of(object, &shape).map(|t| (t.id, t.bytes)).expect("a picture");
+        POOLED.set(false);
+        let stays = textures.of(usual, &shape).expect("a picture").id;
+        v.own(200, object, &shape, None, false);
+        v.own(201, usual, &shape, None, false);
+        let plays = |frames: u64| (0..frames).for_each(|_| _ = textures.idle.frame(true));
+        plays(rested::REST - 1);
+        assert_eq!(v.rested_go(u64::MAX), 0, "it has not rested long enough");
+        plays(1);
+        assert!(v.rested_go(u64::MAX) == size);
+        // The slot shows nothing. The other one is none of those that may go, however long nobody asks for it.
+        assert!(textures.id_of(object).is_none());
+        assert_eq!([200, 201].map(|slot| v.texture_in(slot)), [0, stays]);
+        assert_eq!(textures.given_up(), size, "lists that have it are waited for");
+        // Drawn into again it is another one, and the slot shows that without having been written.
+        POOLED.set(true);
+        let second = textures.of(object, &shape).expect("another picture").id;
+        POOLED.set(false);
+        assert!(second != first && v.texture_in(200) == second);
+        // It rests twice as long now. Asked for in between, it begins anew.
+        plays(rested::REST);
+        assert_eq!(v.rested_go(u64::MAX), 0);
+        assert!(textures.get(object).is_some());
+        plays(rested::REST);
+        assert_eq!(v.rested_go(u64::MAX), 0);
+        plays(rested::REST);
+        assert!(v.rested_go(u64::MAX) == size);
+        assert_eq!(v.texture_in(200), 0);
+        // A slot that shows something else by then is left alone, and an object that is gone leaves nothing behind.
+        POOLED.set(true);
+        let third = textures.of(object, &shape).expect("a third").id;
+        POOLED.set(false);
+        assert_eq!(v.texture_in(200), third);
+        v.own(200, usual, &shape, None, false);
+        plays(4 * rested::REST);
+        assert!(v.rested_go(u64::MAX) == size);
+        assert_eq!(v.texture_in(200), stays);
+        Hears::gone(&*v, object, 0, true);
+        assert!(v.pooled().is_empty() && v.unborn().is_empty());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
 
     #[test]
     fn view_deferral_defaults_to_wine_and_accepts_explicit_overrides() {
